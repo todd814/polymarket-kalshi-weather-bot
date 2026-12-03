@@ -372,7 +372,15 @@ async def settle_pending_trades(db: Session, record_calibration: bool = True) ->
                 trade.pnl = pnl
                 trade.settlement_time = datetime.utcnow()
 
-                if pnl is not None and pnl > 0:
+                dir_lower = (getattr(trade, "direction", "yes") or "yes").lower()
+                is_binary_outcome = settlement_value in (0.0, 1.0)
+                won_outcome = (
+                    (dir_lower in ("up", "yes") and settlement_value == 1.0)
+                    or (dir_lower in ("down", "no") and settlement_value == 0.0)
+                )
+                if is_binary_outcome:
+                    trade.result = "win" if won_outcome else "loss"
+                elif pnl is not None and pnl > 0:
                     trade.result = "win"
                 elif pnl is not None and pnl < 0:
                     trade.result = "loss"
@@ -381,22 +389,27 @@ async def settle_pending_trades(db: Session, record_calibration: bool = True) ->
 
                 settled_trades.append(trade)
 
-                # Record to C-137 calibration harness (strictly for LIVE production trades)
-                if record_calibration and getattr(trade, "is_paper", False) is not True:
+                # Record to C-137 calibration harness (strictly for non-dust LIVE production trades)
+                trade_size_val = float(getattr(trade, "size", 0.0) or 0.0)
+                if record_calibration and getattr(trade, "is_paper", False) is not True and trade_size_val >= 0.10:
                     try:
                         cat = getattr(trade, 'market_type', 'btc') or 'btc'
                         raw_model_prob = getattr(trade, 'model_probability', None)
-                        dir_lower = (getattr(trade, 'direction', 'yes') or 'yes').lower()
                         if raw_model_prob is not None:
                             pred_prob = raw_model_prob if dir_lower in ("up", "yes") else (1.0 - raw_model_prob)
                         else:
                             pred_prob = getattr(trade, 'entry_price', 0.5) or 0.5
+                        actual_outcome = (
+                            (1.0 if won_outcome else 0.0)
+                            if is_binary_outcome
+                            else (1.0 if trade.result == "win" else 0.0)
+                        )
                         calibration_harness.record_settlement(
                             trade_id=str(trade.id),
                             ticker=trade.market_ticker,
                             category=cat,
                             predicted_prob=pred_prob,
-                            actual_outcome=1.0 if trade.result == "win" else 0.0,
+                            actual_outcome=actual_outcome,
                             size=trade.size,
                             entry_price=trade.entry_price,
                             pnl=pnl or 0.0

@@ -296,11 +296,11 @@ class TestC137QuantitativeCore(unittest.TestCase):
     def test_weather_signal_ratchet_and_single_db_session(self):
         """
         Verify:
-          1. C-137 ASOS High-Water Mark Ratchet uses +/-0.5F NWS integer rounding rules:
-             - For 'between' [70, 71], observed high 71.2F does NOT lock NO (rounds to 71F),
-               while observed high 71.6F (>= 71.5F) locks NO (0.001).
-             - For 'above' 71, observed high 71.2F does NOT lock YES, while 71.6F locks YES (0.999).
-             - For 'below' 70, observed high 69.6F (>= 69.5F) locks NO (0.001).
+          1. C-137 ASOS High-Water Mark Ratchet uses +2.0F METAR C->F quantization buffer (0.95/0.05 cap):
+             - For 'between' [70, 71], observed high 71.8F does NOT lock NO (within 2.0F quantization/ASOS buffer),
+               while observed high 73.1F (>= 73.0F) locks NO (model_probability = 0.05).
+             - For 'above' 71, observed high 71.8F does NOT lock YES, while 73.1F locks YES (model_probability = 0.95).
+             - For 'below' 70, observed high 71.1F (>= 71.0F) locks NO (model_probability = 0.05).
           2. scan_for_weather_signals queries BotState once outside the per-market loop.
         """
         import asyncio
@@ -350,24 +350,42 @@ class TestC137QuantitativeCore(unittest.TestCase):
             no_price=0.60,
         )
 
+        m_below = WeatherMarket(
+            slug="KXHIGHNY-TEST-T70",
+            market_id="KXHIGHNY-TEST-T70",
+            platform="kalshi",
+            title="NYC high <70F",
+            city_key="nyc",
+            city_name="New York City",
+            target_date=today,
+            threshold_f=70.0,
+            metric="high",
+            direction="below",
+            yes_price=0.40,
+            no_price=0.60,
+        )
+
         async def run_ratchet_checks():
-            # Case A: Observed high is 71.2F (rounds to 71F -> still inside [70, 71], not > 71)
+            # Case A: Observed high is 71.8F (+0.8F C->F quantization zone -> must NOT lock!)
             with patch.object(ws_mod, "fetch_ensemble_forecast", AsyncMock(return_value=mock_fc)), \
-                 patch.object(ws_mod, "fetch_nws_observed_temperature", AsyncMock(return_value={"high": 71.2, "low": 55.0})):
-                sig_bet_712 = await ws_mod.generate_weather_signal(m_between, bankroll=50.0)
-                self.assertGreater(sig_bet_712.model_probability, 0.50, "71.2F rounds to 71F and must NOT lock NO on 70-71F bracket")
+                 patch.object(ws_mod, "fetch_nws_observed_temperature", AsyncMock(return_value={"high": 71.8, "low": 55.0})):
+                sig_bet_718 = await ws_mod.generate_weather_signal(m_between, bankroll=50.0)
+                self.assertGreater(sig_bet_718.model_probability, 0.50, "71.8F is inside +2.0F buffer and must NOT lock NO on 70-71F bracket")
 
-                sig_abv_712 = await ws_mod.generate_weather_signal(m_above, bankroll=50.0)
-                self.assertLess(sig_abv_712.model_probability, 0.99, "71.2F rounds to 71F and must NOT lock YES on >71F strike")
+                sig_abv_718 = await ws_mod.generate_weather_signal(m_above, bankroll=50.0)
+                self.assertLess(sig_abv_718.model_probability, 0.90, "71.8F is inside +2.0F buffer and must NOT lock YES on >71F strike")
 
-            # Case B: Observed high is 71.6F (rounds to 72F -> busts [70, 71] and locks > 71)
+            # Case B: Observed high clears +2.0F buffer (73.1F >= 73.0F) and +1.0F buffer for below (71.1F >= 71.0F)
             with patch.object(ws_mod, "fetch_ensemble_forecast", AsyncMock(return_value=mock_fc)), \
-                 patch.object(ws_mod, "fetch_nws_observed_temperature", AsyncMock(return_value={"high": 71.6, "low": 55.0})):
-                sig_bet_716 = await ws_mod.generate_weather_signal(m_between, bankroll=50.0)
-                self.assertAlmostEqual(sig_bet_716.model_probability, 0.001, places=4)
+                 patch.object(ws_mod, "fetch_nws_observed_temperature", AsyncMock(return_value={"high": 73.1, "low": 55.0})):
+                sig_bet_731 = await ws_mod.generate_weather_signal(m_between, bankroll=50.0)
+                self.assertAlmostEqual(sig_bet_731.model_probability, 0.05, places=4)
 
-                sig_abv_716 = await ws_mod.generate_weather_signal(m_above, bankroll=50.0)
-                self.assertAlmostEqual(sig_abv_716.model_probability, 0.999, places=4)
+                sig_abv_731 = await ws_mod.generate_weather_signal(m_above, bankroll=50.0)
+                self.assertAlmostEqual(sig_abv_731.model_probability, 0.95, places=4)
+
+                sig_blw_731 = await ws_mod.generate_weather_signal(m_below, bankroll=50.0)
+                self.assertAlmostEqual(sig_blw_731.model_probability, 0.05, places=4)
 
             # Verify scan_for_weather_signals opens SessionLocal only once for bankroll lookup across multiple markets
             mock_session = MagicMock()
@@ -929,7 +947,8 @@ class TestC137QuantitativeCore(unittest.TestCase):
 
         async def run_scheduler_and_settlement_checks():
             # Ensure T+1 window and threshold live gate don't block legacy scheduler unit mocks at arbitrary UTC hours
-            with patch.object(sched_mod.settings, "WEATHER_FUTURE_MIN_UTC_HOUR", 0), \
+            with patch.object(sched_mod.settings, "WEATHER_ALLOW_FUTURE_LIVE", True), \
+                 patch.object(sched_mod.settings, "WEATHER_FUTURE_MIN_UTC_HOUR", 0), \
                  patch.object(sched_mod.settings, "WEATHER_ALLOW_THRESHOLD_LIVE", True):
                 # A0. create_order raises exception -> must NOT call db.add(trade)
                 mock_db = MagicMock()
@@ -1139,6 +1158,7 @@ class TestC137QuantitativeCore(unittest.TestCase):
 
             order_mock = AsyncMock(return_value={"order": {"order_id": "ord-live-1", "fill_count": 10}})
             with patch.object(sched_mod.settings, "KALSHI_EXECUTE_ORDERS", True), \
+                 patch.object(sched_mod.settings, "WEATHER_ALLOW_FUTURE_LIVE", True), \
                  patch.object(sched_mod.settings, "WEATHER_FUTURE_MIN_UTC_HOUR", 0), \
                  patch.object(sched_mod.settings, "WEATHER_ALLOW_THRESHOLD_LIVE", True), \
                  patch("backend.core.weather_signals.scan_for_weather_signals", AsyncMock(return_value=[live_sig, paper_sig])), \
@@ -1256,6 +1276,7 @@ class TestC137QuantitativeCore(unittest.TestCase):
 
             order_mock = AsyncMock(return_value={"order": {"order_id": "ord-live-promo", "fill_count": 10}})
             with patch.object(sched_mod.settings, "KALSHI_EXECUTE_ORDERS", True), \
+                 patch.object(sched_mod.settings, "WEATHER_ALLOW_FUTURE_LIVE", True), \
                  patch.object(sched_mod.settings, "WEATHER_FUTURE_MIN_UTC_HOUR", 0), \
                  patch.object(sched_mod.settings, "WEATHER_ALLOW_THRESHOLD_LIVE", True), \
                  patch("backend.core.weather_signals.scan_for_weather_signals", AsyncMock(return_value=[sig])), \
@@ -1856,7 +1877,7 @@ class TestC137QuantitativeCore(unittest.TestCase):
         today = date.today()
         tomorrow = today + timedelta(days=1)
 
-        # Non-ratchet threshold signal (model_probability=0.70, direction="below")
+        # Non-ratchet and ratcheted threshold signals (direction="below"/"above")
         mkt_thresh = WeatherMarket(
             slug="KXHIGHAUS-TODAY-T70", market_id="KXHIGHAUS-TODAY-T70", platform="kalshi",
             title="Austin <70F", city_key="austin", city_name="Austin", target_date=today,
@@ -1865,6 +1886,15 @@ class TestC137QuantitativeCore(unittest.TestCase):
         sig_thresh = WeatherTradingSignal(
             market=mkt_thresh, model_probability=0.70, market_probability=0.50,
             edge=0.18, direction="yes", confidence=0.80, suggested_size=2.0,
+        )
+        mkt_ratchet_t = WeatherMarket(
+            slug="KXHIGHTBOS-TODAY-T69", market_id="KXHIGHTBOS-TODAY-T69", platform="kalshi",
+            title="Boston >69F", city_key="boston", city_name="Boston", target_date=today,
+            threshold_f=69.0, metric="high", direction="above", yes_price=0.30, no_price=0.70,
+        )
+        sig_ratchet_t = WeatherTradingSignal(
+            market=mkt_ratchet_t, model_probability=0.95, market_probability=0.30,
+            edge=0.60, direction="yes", confidence=0.90, suggested_size=2.0,
         )
         # Future bracket signal ($1.70 risk fits inside 12.5% of $14.14 = $1.77)
         mkt_tmrw = WeatherMarket(
@@ -1913,19 +1943,37 @@ class TestC137QuantitativeCore(unittest.TestCase):
             # sig_chi ($2.00) executes; today_pending becomes $2.00 (<$3.54), wait sig_chi uses suggested_size=3.00 -> $2.80 (7x0.40), then sig_mia skipped once >= $3.54!
             with patch.object(sched_mod.settings, "KALSHI_EXECUTE_ORDERS", True), \
                  patch.object(sched_mod.settings, "WEATHER_ALLOW_THRESHOLD_LIVE", False), \
-                 patch.object(sched_mod, "_is_future_entry_window_open", return_value=False), \
-                 patch("backend.core.weather_signals.scan_for_weather_signals", AsyncMock(return_value=[sig_thresh, sig_tmrw, sig_chi, sig_mia])), \
+                 patch.object(sched_mod.settings, "WEATHER_ALLOW_FUTURE_LIVE", False), \
+                 patch.object(sched_mod, "_is_future_entry_window_open", return_value=True), \
+                 patch("backend.core.weather_signals.scan_for_weather_signals", AsyncMock(return_value=[sig_thresh, sig_ratchet_t, sig_tmrw, sig_chi, sig_mia])), \
                  patch.object(sched_mod, "SessionLocal", return_value=mock_db), \
                  patch.object(sched_mod, "PaperSessionLocal", return_value=MagicMock()), \
                  patch("backend.data.kalshi_client.kalshi_credentials_present", return_value=True), \
                  patch("backend.data.kalshi_client.KalshiClient.create_order", order_mock):
                 await sched_mod.weather_scan_and_trade_job()
-                # sig_thresh and sig_tmrw skipped -> sig_chi ($2.00 filled) executes, sig_mia ($2.00 filled) executes -> wait: 2.00 + 2.00 = 4.00 if second fits while today_pending=2.0 < 3.54.
-                # Verify neither sig_thresh nor sig_tmrw triggered an order
+                # Verify both threshold (-T, even ratcheted) and T+1 (even >=18Z) are blocked while T+0 -B executes
                 called_tickers = [c.kwargs["ticker"] for c in order_mock.call_args_list]
                 self.assertNotIn(mkt_thresh.market_id, called_tickers)
+                self.assertNotIn(mkt_ratchet_t.market_id, called_tickers)
                 self.assertNotIn(mkt_tmrw.market_id, called_tickers)
                 self.assertIn(mkt_chi.market_id, called_tickers)
+
+            # Also verify WEATHER_ALLOW_FUTURE_LIVE=True still enforces 18:00 UTC delay
+            mock_db_fut = MagicMock()
+            mock_db_fut.query.return_value.first.return_value = MagicMock(bankroll=14.14, is_running=True, total_trades=0)
+            mock_db_fut.query.return_value.filter.return_value.all.return_value = []
+            mock_db_fut.query.return_value.filter.return_value.first.return_value = None
+            order_mock_fut = AsyncMock()
+            with patch.object(sched_mod.settings, "KALSHI_EXECUTE_ORDERS", True), \
+                 patch.object(sched_mod.settings, "WEATHER_ALLOW_FUTURE_LIVE", True), \
+                 patch.object(sched_mod, "_is_future_entry_window_open", return_value=False), \
+                 patch("backend.core.weather_signals.scan_for_weather_signals", AsyncMock(return_value=[sig_tmrw])), \
+                 patch.object(sched_mod, "SessionLocal", return_value=mock_db_fut), \
+                 patch.object(sched_mod, "PaperSessionLocal", return_value=MagicMock()), \
+                 patch("backend.data.kalshi_client.kalshi_credentials_present", return_value=True), \
+                 patch("backend.data.kalshi_client.KalshiClient.create_order", order_mock_fut):
+                await sched_mod.weather_scan_and_trade_job()
+                self.assertEqual(order_mock_fut.call_count, 0)
 
             # Check proportional cap blocks sig_mia when open today exposure is already $3.54 (25% of $14.14)
             held_today = MagicMock(market_ticker=mkt_chi.market_id, direction="yes", size=3.54, model_probability=0.50, settled=False, is_paper=False)
@@ -2002,6 +2050,106 @@ class TestC137QuantitativeCore(unittest.TestCase):
         )
         with patch("backend.core.hourly_signals.settings.HOURLY_MIN_EDGE_THRESHOLD", 0.08):
             self.assertFalse(sig_7pct.passes_threshold, "0.07 edge must be rejected when HOURLY_MIN_EDGE_THRESHOLD=0.08")
+
+    def test_vetted_near_bracket_no_guard(self):
+        """
+        Verify near-bracket NO guard:
+          - NO on [67, 68] with ensemble mean 67.5F (inside) or 66.2F (0.8F away <= 1.0F) is blocked.
+          - NO on [67, 68] with ensemble mean 64.5F (2.5F away > 1.0F) passes.
+          - YES on [67, 68] with ensemble mean 67.5F still passes normally.
+        """
+        import asyncio
+        from unittest.mock import patch, AsyncMock
+        from backend.data.weather import EnsembleForecast
+        from backend.data.weather_markets import WeatherMarket
+        import backend.core.weather_signals as ws_mod
+
+        today = ws_mod.get_station_local_date("nyc")
+        mkt_no = WeatherMarket(
+            slug="KXHIGHNY-TEST-B67.5", market_id="KXHIGHNY-TEST-B67.5", platform="kalshi",
+            title="NYC high 67-68F", city_key="nyc", city_name="New York City",
+            target_date=today, threshold_f=67.0, cap_f=68.0, metric="high", direction="between",
+            yes_price=0.70, no_price=0.30,
+        )
+        mkt_yes = WeatherMarket(
+            slug="KXHIGHNY-TEST-B67.5", market_id="KXHIGHNY-TEST-B67.5", platform="kalshi",
+            title="NYC high 67-68F", city_key="nyc", city_name="New York City",
+            target_date=today, threshold_f=67.0, cap_f=68.0, metric="high", direction="between",
+            yes_price=0.25, no_price=0.75,
+        )
+        # Mean ~66.2F (0.8F from 67-68F), raw YES = 44% -> model NO = 62.6% vs 30% ask (would normally take NO!)
+        fc_near = EnsembleForecast(
+            city_key="nyc", city_name="New York City", target_date=today,
+            member_highs=[65.2] * 46 + [67.3] * 36, member_lows=[50.0] * 82,
+        )
+        # Mean 64.5F (2.5F from 67-68F), raw YES = 10/82 = 12.2% vs 70% market (div 57.8%? keep div <= 35%: mkt_no_div)
+        mkt_no_far = WeatherMarket(
+            slug="KXHIGHNY-TEST-B67.5", market_id="KXHIGHNY-TEST-B67.5", platform="kalshi",
+            title="NYC high 67-68F", city_key="nyc", city_name="New York City",
+            target_date=today, threshold_f=67.0, cap_f=68.0, metric="high", direction="between",
+            yes_price=0.45, no_price=0.55,
+        )
+        fc_far = EnsembleForecast(
+            city_key="nyc", city_name="New York City", target_date=today,
+            member_highs=[63.8] * 68 + [67.2] * 14, member_lows=[50.0] * 82,
+        )
+
+        async def run_checks():
+            with patch.object(ws_mod, "fetch_nws_observed_temperature", AsyncMock(return_value=None)):
+                with patch.object(ws_mod, "fetch_ensemble_forecast", AsyncMock(return_value=fc_near)):
+                    sig_near_no = await ws_mod.generate_weather_signal(mkt_no, bankroll=50.0)
+                    self.assertEqual(sig_near_no.direction, "no")
+                    self.assertEqual(sig_near_no.edge, 0.0)
+                    self.assertIn("near-bracket NO guard", sig_near_no.reasoning)
+
+                    sig_near_yes = await ws_mod.generate_weather_signal(mkt_yes, bankroll=50.0)
+                    self.assertEqual(sig_near_yes.direction, "yes")
+                    self.assertGreater(sig_near_yes.edge, 0.08)
+
+                with patch.object(ws_mod, "fetch_ensemble_forecast", AsyncMock(return_value=fc_far)):
+                    sig_far_no = await ws_mod.generate_weather_signal(mkt_no_far, bankroll=50.0)
+                    self.assertEqual(sig_far_no.direction, "no")
+                    self.assertGreater(sig_far_no.edge, 0.08)
+
+        asyncio.run(run_checks())
+
+    def test_settlement_binary_outcome_and_dust_stub_calibration_skip(self):
+        """
+        Verify settle_pending_trades:
+          1. Uses settlement_value (0.0/1.0) directly for trade.result even when pnl==0.0 on a $0.01 dust stub.
+          2. Skips calibration_harness.record_settlement for <$0.10 dust stubs, while recording >=$0.10 live trades.
+        """
+        import asyncio
+        from unittest.mock import patch, AsyncMock, MagicMock
+        from backend.models.database import Trade
+        import backend.core.settlement as settle_mod
+
+        dust_win_no = Trade(
+            id=501, market_ticker="KXHIGHTBOS-26NOV24-B49.5", platform="kalshi",
+            event_slug="KXHIGHTBOS-26NOV24-B49.5", market_type="weather", direction="no",
+            entry_price=0.64, size=0.01, model_probability=0.15, settled=False, is_paper=False,
+        )
+        real_win_no = Trade(
+            id=502, market_ticker="KXHIGHLAX-26NOV23-B69.5", platform="kalshi",
+            event_slug="KXHIGHLAX-26NOV23-B69.5", market_type="weather", direction="no",
+            entry_price=0.58, size=1.16, model_probability=0.23, settled=False, is_paper=False,
+        )
+        mock_db = MagicMock()
+        mock_db.query.return_value.filter.return_value.all.return_value = [dust_win_no, real_win_no]
+        rec_mock = MagicMock()
+
+        async def run_check():
+            with patch.object(settle_mod, "check_weather_settlement", AsyncMock(side_effect=[(True, 0.0, 0.0), (True, 0.0, 0.80)])), \
+                 patch.object(settle_mod.calibration_harness, "record_settlement", rec_mock):
+                settled = await settle_mod.settle_pending_trades(mock_db, record_calibration=True)
+                self.assertEqual(len(settled), 2)
+                self.assertEqual(dust_win_no.result, "win")
+                self.assertEqual(real_win_no.result, "win")
+                self.assertEqual(rec_mock.call_count, 1)
+                self.assertEqual(rec_mock.call_args.kwargs["trade_id"], "502")
+                self.assertEqual(rec_mock.call_args.kwargs["actual_outcome"], 1.0)
+
+        asyncio.run(run_check())
 
 
 if __name__ == "__main__":

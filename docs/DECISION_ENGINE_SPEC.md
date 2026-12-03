@@ -95,10 +95,11 @@ Count fraction of the 82 ensemble members satisfying the contract strike conditi
 $$\text{raw\_yes\_prob} = \frac{\sum_{i=1}^{N} \mathbb{I}(\text{member}_i \text{ satisfies condition})}{N}$$
 
 ### B. Station-Local High-Water Mark Ratchet (Ground Truth Guarantee)
-For same-day contracts (`target_date == station_local_today`), temperature is monotonically non-decreasing during daylight hours. If current observed high from the official NWS ASOS station already resolves the strike:
-- **Above / Greater:** If $\text{observed\_high} \ge \text{threshold} + 0.5^\circ\text{F} \implies P(\text{YES}) = 0.999$ (Guaranteed Win).
-- **Below / Less:** If $\text{observed\_high} \ge \text{threshold} - 0.5^\circ\text{F} \implies P(\text{YES}) = 0.001$ (Guaranteed Loss / 0.999 NO).
-- **Between Bracket:** If $\text{observed\_high} \ge \text{cap} + 0.5^\circ\text{F} \implies P(\text{YES}) = 0.001$ (Exceeded Upper Bound / 0.999 NO).
+For same-day contracts (`target_date == station_local_today`), temperature is monotonically non-decreasing during daylight hours. To clear whole-°C METAR quantization (`±0.9°F`) and bound Brier shocks (`WEATHER_RATCHET_BUFFER_F = 2.0`, `WEATHER_RATCHET_PROB_CAP = 0.95`), if observed station high clears the quantized buffer:
+- **Above / Greater:** If $\text{observed\_high} \ge \text{threshold} + 2.0^\circ\text{F} \implies P(\text{YES}) = 0.95$ (Quantized Lock).
+- **Below / Less:** If $\text{observed\_high} \ge \text{threshold} + 1.0^\circ\text{F} \implies P(\text{YES}) = 0.05$ (0.95 NO).
+- **Between Bracket:** If $\text{observed\_high} \ge \text{cap} + 2.0^\circ\text{F} \implies P(\text{YES}) = 0.05$ (0.95 NO).
+Note: Calibration lockouts apply strictly to all signals including ratchets, and non-ratchet `-T` / all `-T` live entries obey `WEATHER_ALLOW_THRESHOLD_LIVE = False`.
 
 ### C. Bayesian Market Shrinkage & Tail-Risk Clamping
 Unless an ASOS ratchet is active, the raw ensemble probability is shrunk 30% toward the clean market reference prior (`market_ref_yes`) and capped at **0.85 maximum**:
@@ -128,9 +129,11 @@ Before any trade can be considered, it must clear five consecutive filters:
 4. **Unclipped Phantom Edge Guard (`WEATHER_MAX_DIVERGENCE = 0.35`):**
    $$|\text{raw\_yes\_prob} - \text{market\_ref\_yes}| \le 0.35$$
    Measured on unclipped `raw_yes_prob` against clean `market_ref_yes` (including one-sided empty books).
-5. **Minimum Edge Hurdle:**
+5. **Near-Bracket `NO` Over-Dispersion Guard (`WEATHER_BRACKET_NO_MIN_MEAN_DISTANCE_F = 1.0`):**
+   Blocks non-ratchet `NO` trades on `2°F` brackets when the ensemble mean sits within `1.0°F` of the bracket interval (or inside it).
+6. **Minimum Edge Hurdle:**
    - Same-Day (Today / T+0): $\text{Edge} \ge 0.08$ (8% net edge).
-   - Future (Tomorrow / T+1): $\text{Edge} \ge 0.12$ (12% net edge), gated until `18:00 UTC`.
+   - Future (Tomorrow / T+1): Live T+1 execution disabled (`WEATHER_ALLOW_FUTURE_LIVE = False`; Track 2 paper still collects T+1 data).
 
 ---
 
@@ -152,10 +155,10 @@ The bot segregates capital into two strictly proportional temporal buckets:
 
 | Bucket | Proportional Cap | Timing / Type Gate | Edge Hurdle | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| **Today (T+0)** | $25\%$ of Bankroll | 24/7 (Non-ratchet `-T` paused live) | $8\%$ | Same-day high-precision execution + ASOS ratchet locks |
-| **Future (T+1)** | $12.5\%$ of Bankroll | After `18:00 UTC` only | $12\%$ | Pre-allocation after 12Z NBM/ECMWF/GFS + deeper books |
+| **Today (T+0)** | $25\%$ of Bankroll | 24/7 (`-T` paused live) | $8\%$ | Same-day `-B` brackets + 2.0°F quantized ASOS ratchets |
+| **Future (T+1)** | $12.5\%$ of Bankroll | Live disabled (`WEATHER_ALLOW_FUTURE_LIVE = False`) | $12\%$ | Track 2 paper only (after `18:00 UTC` if enabled) |
 
-- **Rolling Self-Healing Calibration:** Kill-switch audits a rolling `30`-trade window (`WEATHER_CALIBRATION_ROLLING_WINDOW = 30`). ASOS ratchets are exempt from lockout.
+- **Rolling Self-Healing Calibration:** Kill-switch audits a rolling `30`-trade window (`WEATHER_CALIBRATION_ROLLING_WINDOW = 30`). Calibration lockouts apply strictly to all signals; `<$0.10` dust fills are excluded from calibration and city-date slot counts, and binary outcome (`win`/`loss`) is recorded directly from `settlement_value`.
 - **City-Date Concentration Cap:** `WEATHER_MAX_POSITIONS_PER_CITY_DATE = 1`.
 - **Sub-$1.00 Dust Fill Consolidation:** Sub-$1.00 partial fills are topped up and merged into the existing DB row.
 

@@ -405,7 +405,7 @@ async def weather_scan_and_trade_job():
                         existing_size = getattr(existing_live, "size", None)
                         if (
                             isinstance(existing_size, (int, float))
-                            and 0 < float(existing_size) < MIN_TRADE_SIZE
+                            and 0.0 <= float(existing_size) < MIN_TRADE_SIZE
                             and getattr(existing_live, "direction", None) == signal.direction
                         ):
                             # Sub-$1.00 dust stub fill (e.g. $0.03 or $0.05 fractional IOC sweep):
@@ -447,13 +447,14 @@ async def weather_scan_and_trade_job():
                             log_event("info", f"City concentration limit ({max_pos_per_city_date}) reached for {sig_city} on {sig_target_dt}; skipping correlated strike")
                             continue
 
-                    # Gate non-ratchet threshold (-T) contracts from live execution until bias-corrected NBM proves positive Brier
-                    is_ratchet_signal = (signal.model_probability >= 0.95 or signal.model_probability <= 0.05)
+                    # Gate non-ratchet/all threshold (-T) contracts from live execution when WEATHER_ALLOW_THRESHOLD_LIVE is False
                     is_threshold_contract = (getattr(signal.market, "direction", "") != "between")
-                    if is_threshold_contract and not is_ratchet_signal and not getattr(settings, "WEATHER_ALLOW_THRESHOLD_LIVE", False):
+                    if is_threshold_contract and not getattr(settings, "WEATHER_ALLOW_THRESHOLD_LIVE", False):
                         continue
 
                     if is_future_contract:
+                        if not getattr(settings, "WEATHER_ALLOW_FUTURE_LIVE", False):
+                            continue
                         if not _is_future_entry_window_open():
                             continue
                         if signal.edge < FUTURE_MIN_EDGE_HURDLE:
@@ -574,7 +575,7 @@ async def weather_scan_and_trade_job():
                         state.total_trades += 1
 
                     trades_executed += 1
-                    if sig_city and sig_target_dt:
+                    if sig_city and sig_target_dt and trade_size >= 0.10:
                         city_date_counts[(sig_city, sig_target_dt)] = city_date_counts.get((sig_city, sig_target_dt), 0) + 1
                     if is_future_contract:
                         future_pending += trade_size

@@ -94,26 +94,39 @@ async def generate_weather_signal(
     is_same_day = (market.target_date == station_today)
     ratchet_applied = False
     if is_same_day and market.metric == "high":
+        ratchet_buf = getattr(settings, "WEATHER_RATCHET_BUFFER_F", 2.0)
+        ratchet_cap = getattr(settings, "WEATHER_RATCHET_PROB_CAP", 0.95)
+        ratchet_floor = round(1.0 - ratchet_cap, 4)
+        below_buf = max(0.5, ratchet_buf - 1.0)
         try:
             obs = await fetch_nws_observed_temperature(market.city_key, station_today)
             if obs and obs.get("high") is not None:
                 observed_high = obs["high"]
                 if market.direction in ("above", "greater"):
-                    if observed_high >= market.threshold_f + 0.5:
+                    if observed_high >= market.threshold_f + ratchet_buf:
                         ratchet_applied = True
-                        model_yes_prob = 0.999  # Threshold already exceeded today! YES guaranteed!
-                        logger.info(f"[C-137 RATCHET WIN] {market.slug}: High so far {observed_high:.1f}F >= {market.threshold_f + 0.5:.1f}F -> YES LOCKED")
+                        model_yes_prob = ratchet_cap
+                        logger.info(
+                            f"[C-137 RATCHET WIN] {market.slug}: High so far {observed_high:.1f}F "
+                            f">= {market.threshold_f + ratchet_buf:.1f}F -> YES LOCKED ({ratchet_cap:.0%})"
+                        )
                 elif market.direction in ("below", "less"):
-                    if observed_high >= market.threshold_f - 0.5:
+                    if observed_high >= market.threshold_f + below_buf:
                         ratchet_applied = True
-                        model_yes_prob = 0.001  # Threshold already reached today! Cannot be below!
-                        logger.info(f"[C-137 RATCHET LOSS] {market.slug}: High so far {observed_high:.1f}F >= {market.threshold_f - 0.5:.1f}F -> NO LOCKED")
+                        model_yes_prob = ratchet_floor
+                        logger.info(
+                            f"[C-137 RATCHET LOSS] {market.slug}: High so far {observed_high:.1f}F "
+                            f">= {market.threshold_f + below_buf:.1f}F -> NO LOCKED ({ratchet_cap:.0%})"
+                        )
                 elif market.direction == "between":
                     cap = getattr(market, "cap_f", None) or (market.threshold_f + 1.0)
-                    if observed_high >= cap + 0.5:
+                    if observed_high >= cap + ratchet_buf:
                         ratchet_applied = True
-                        model_yes_prob = 0.001  # High already exceeded cap! Cannot land in between bracket!
-                        logger.info(f"[C-137 RATCHET LOSS] {market.slug}: High so far {observed_high:.1f}F >= cap {cap + 0.5:.1f}F -> NO LOCKED")
+                        model_yes_prob = ratchet_floor
+                        logger.info(
+                            f"[C-137 RATCHET LOSS] {market.slug}: High so far {observed_high:.1f}F "
+                            f">= cap {cap + ratchet_buf:.1f}F -> NO LOCKED ({ratchet_cap:.0%})"
+                        )
         except Exception as e:
             logger.debug(f"Failed to check ASOS ratchet for {market.city_key}: {e}")
 
@@ -177,9 +190,12 @@ async def generate_weather_signal(
         spread = max(0.0, (market_yes_prob + market_no_prob) - 1.0)
     max_spread = 0.10
 
+    # Ensemble stats for filters & reasoning
+    mean_val = forecast.mean_high if market.metric == "high" else forecast.mean_low
+    std_val = forecast.std_high if market.metric == "high" else forecast.std_low
+
     filter_notes = []
-    # Deterministic ASOS ground-truth ratchets are exempt from statistical calibration lockouts
-    if not is_permitted and not ratchet_applied:
+    if not is_permitted:
         edge = 0.0
         filter_notes.append(lockout_reason or "category locked")
 
@@ -206,6 +222,22 @@ async def generate_weather_signal(
         if divergence > max_divergence:
             edge = 0.0
             filter_notes.append(f"divergence {divergence:.0%} > {max_divergence:.0%} (phantom edge guard)")
+
+    # Vetted Near-Bracket NO Over-Dispersion Guard:
+    # Ensemble spread variance makes NO on 2F brackets near the forecast mean -EV (N=43, z=-2.35, -$52.77).
+    if market.direction == "between" and direction == "no" and not ratchet_applied and edge > 0.0:
+        cap = getattr(market, "cap_f", None) or (market.threshold_f + 1.0)
+        min_dist = getattr(settings, "WEATHER_BRACKET_NO_MIN_MEAN_DISTANCE_F", 1.0)
+        dist_to_brk = (
+            0.0
+            if (market.threshold_f <= mean_val <= cap)
+            else min(abs(mean_val - market.threshold_f), abs(mean_val - cap))
+        )
+        if dist_to_brk <= min_dist:
+            edge = 0.0
+            filter_notes.append(
+                f"near-bracket NO guard (mean {mean_val:.1f}F within {min_dist:.1f}F of {market.threshold_f:.0f}-{cap:.0f}F)"
+            )
 
     # Kelly sizing using true entry price, fee deduction, and current live bankroll
     if bankroll is None:
@@ -236,9 +268,7 @@ async def generate_weather_signal(
     ) if edge > 0 else 0.0
     suggested_size = min(suggested_size, settings.WEATHER_MAX_TRADE_SIZE)
 
-    # Ensemble stats & seasonal climatological context for display
-    mean_val = forecast.mean_high if market.metric == "high" else forecast.mean_low
-    std_val = forecast.std_high if market.metric == "high" else forecast.std_low
+    # Seasonal climatological context for display
 
     season = get_season_name(market.target_date.month, market.target_date.day)
     normals_table = CLIMATOLOGICAL_NORMALS_F.get(market.city_key, CLIMATOLOGICAL_NORMALS_F["nyc"])

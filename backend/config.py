@@ -85,6 +85,10 @@ class Settings(BaseSettings):
     WEATHER_ENSEMBLE_MIN_STD_T0: float = 1.3  # Minimum calibrated std (deg F) for T+0
     WEATHER_ENSEMBLE_MIN_STD_T1: float = 2.0  # Minimum calibrated std (deg F) for T+1+
     WEATHER_CALIBRATION_ROLLING_WINDOW: int = 30  # Rolling trade window for Brier kill-switch
+    WEATHER_ALLOW_FUTURE_LIVE: bool = False  # Block live T+1 entries (Track 2 paper keeps collecting data)
+    WEATHER_RATCHET_BUFFER_F: float = 2.0  # Clear whole-deg-C METAR quantization (+/-0.9F) before ratchet locks
+    WEATHER_RATCHET_PROB_CAP: float = 0.95  # Bound worst-case Brier shock on ASOS ratchets
+    WEATHER_BRACKET_NO_MIN_MEAN_DISTANCE_F: float = 1.0  # Block non-ratchet bracket NO within 1.0F of ensemble mean
 
     # Hourly weather trading settings (100% paper-only)
     HOURLY_WEATHER_ENABLED: bool = True
